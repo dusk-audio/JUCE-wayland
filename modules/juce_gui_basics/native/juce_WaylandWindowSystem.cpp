@@ -62,10 +62,11 @@ struct WaylandPipeTransfer
             drain();
             if (complete || failed) break;
             const auto remaining = millisecondsLeft (deadline);
-            if (remaining == 0) { failed = true; break; }
+            if (remaining == 0) { failed = timedOut = true; break; }
             pollfd request { fd, POLLIN, 0 };
             const auto result = poll (&request, 1, remaining);
             if (result < 0 && errno == EINTR) continue;
+            timedOut = result == 0;
             if (result <= 0 || (request.revents & POLLNVAL)) failed = true;
         }
         return complete && ! failed;
@@ -141,7 +142,7 @@ struct WaylandPipeTransfer
 
     int fd;
     std::vector<char> bytes;
-    bool complete = false, failed = false;
+    bool complete = false, failed = false, timedOut = false;
 };
 
 
@@ -1743,16 +1744,11 @@ void WaylandWindowSystem::setupDataDeviceCallbacks()
             auto* self = static_cast<WaylandWindowSystem*>(data);
             auto* previous = self->clipboardOffer;
             self->clipboardOffer = offer;
-            const auto generation = ++self->clipboardGeneration;
+            ++self->clipboardGeneration;
             self->currentClipboardText.clear();
-            self->releaseOffer (previous);
             const auto found = self->offers.find (offer);
-            if (found == self->offers.end() || found->second.text.isEmpty()) return;
-            self->readOfferData (offer, found->second.text, [self, generation] (const String& text)
-            {
-                if (generation == self->clipboardGeneration)
-                    self->currentClipboardText = text;
-            });
+            self->clipboardTextCurrent = found == self->offers.end() || found->second.text.isEmpty();
+            self->releaseOffer (previous);
         }
     };
     
@@ -2263,13 +2259,21 @@ void WaylandWindowSystem::releaseOffer (wl_data_offer* offer)
 void WaylandWindowSystem::readOfferData (wl_data_offer* offer, const String& mimeType,
                                        std::function<void (const String&)> callback)
 {
+    const auto fail = [&mimeType] (const String& reason)
+    {
+        std::cerr << "Wayland data offer read of " << mimeType << " failed: " << reason << std::endl;
+    };
     int pipeFds[2];
-    if (! offer || pipe2 (pipeFds, O_CLOEXEC) != 0) return;
+    if (! offer) return;
+    if (pipe2 (pipeFds, O_CLOEXEC) != 0) return fail ("no pipe, errno " + String (errno));
     WaylandPipeTransfer transfer (pipeFds[0]);
     const ScopedValueSetter<WaylandPipeTransfer*> active (activeTransfer, &transfer);
     WaylandSymbols::getInstance()->dataOfferReceive (offer, mimeType.toRawUTF8(), pipeFds[1]);
     close (pipeFds[1]);
-    if (WaylandSymbols::getInstance()->displayRoundtrip (display) < 0 || ! transfer.receive()) return;
+    if (WaylandSymbols::getInstance()->displayRoundtrip (display) < 0) return fail ("the display connection failed");
+    if (! transfer.receive())
+        return fail (String (transfer.timedOut ? "timed out" : "the pipe failed") + " after "
+                     + String ((int64) transfer.bytes.size()) + " bytes");
     callback (transfer.bytes.empty() ? String() : String::fromUTF8 (transfer.bytes.data(), (int) transfer.bytes.size()));
 }
 
@@ -2282,6 +2286,7 @@ void WaylandWindowSystem::copyTextToClipboard (const String& text)
     clipboardSource = replacement;
     publishedClipboardText = text;
     currentClipboardText = text;
+    clipboardTextCurrent = true;
     ++clipboardGeneration;
 
     WaylandSymbols::getInstance()->dataSourceOffer (clipboardSource, "text/plain");
@@ -2319,9 +2324,38 @@ void WaylandWindowSystem::copyTextToClipboard (const String& text)
     WaylandSymbols::getInstance()->dataDeviceSetSelection (dataDevice, clipboardSource, currentMouseSerial);
 }
 
-String WaylandWindowSystem::getTextFromClipboard() const
+String WaylandWindowSystem::getTextFromClipboard()
 {
-    return currentClipboardText;
+    if (clipboardTextCurrent)
+        return currentClipboardText;
+
+    // A read nested in another transfer's roundtrip can wait out its deadline
+    // on a source that is still blocked writing the outer pipe, which nothing
+    // drains until the nested read gives up.
+    if (activeTransfer != nullptr)
+    {
+        std::cerr << "Wayland clipboard: a paste inside another transfer got no text" << std::endl;
+        return {};
+    }
+
+    const auto found = offers.find (clipboardOffer);
+    if (found == offers.end())
+        return {};
+
+    // A selection event dispatched during the read makes the text stale for
+    // later pastes, but it is still what this paste found on the clipboard.
+    const auto generation = clipboardGeneration;
+    const auto mimeType = found->second.text;
+    String text;
+    readOfferData (clipboardOffer, mimeType, [this, generation, &text] (const String& received)
+    {
+        text = received;
+        if (generation != clipboardGeneration)
+            return;
+        currentClipboardText = received;
+        clipboardTextCurrent = true;
+    });
+    return text;
 }
 
 bool WaylandWindowSystem::externalDragFileInit (WaylandWindow* window, const StringArray& files, bool canMoveFiles, std::function<void()>&& callback)

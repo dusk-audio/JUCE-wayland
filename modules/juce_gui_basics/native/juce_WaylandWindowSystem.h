@@ -125,7 +125,7 @@ public:
     
     // Clipboard interface
     void copyTextToClipboard (const String&);
-    String getTextFromClipboard() const;
+    String getTextFromClipboard();
     
     wl_display* getDisplay() { return display; }
     wl_compositor* getCompositor() { return compositor; }
@@ -242,6 +242,7 @@ private:
     String publishedClipboardText;
     wl_data_offer* clipboardOffer = nullptr;
     uint64 clipboardGeneration = 0;
+    bool clipboardTextCurrent = true;
     WaylandPipeTransfer* activeTransfer = nullptr;
   
     std::unique_ptr<WaylandInputState> inputState;

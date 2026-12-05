@@ -32,7 +32,7 @@ public:
             WaylandPipeTransfer receiver (fds[0]);
             expect (WaylandPipeTransfer::send (fds[1], "", 0, &receiver));
             expect (receiver.receive());
-            expect (receiver.bytes.empty());
+            expect (receiver.bytes.empty() && ! receiver.timedOut);
         }
 
         beginTest ("A fragmented UTF-8 character is decoded only after EOF");
@@ -59,7 +59,7 @@ public:
             WaylandPipeTransfer receiver (fds[0]);
             expectEquals ((int) write (fds[1], "part", 4), 4);
             expect (! receiver.receive (5));
-            expect (receiver.failed && ! receiver.complete);
+            expect (receiver.failed && receiver.timedOut && ! receiver.complete);
             close (fds[1]);
         }
 
